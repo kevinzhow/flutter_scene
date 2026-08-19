@@ -186,7 +186,7 @@ class PhysicsWorld extends Component {
       includeDynamic: includeDynamic,
       includeTriggers: includeTriggers,
     ))
-      if (_wrapRay(hit) case final wrapped?) wrapped,
+      ?_wrapRay(hit),
   ];
 
   List<OverlapHit> overlapSphere(
