@@ -179,4 +179,24 @@ void main() {
       }
     });
   });
+
+  group('nearestBlockAlignedDimension', () {
+    test('keeps aligned texture dimensions unchanged', () {
+      expect(nearestBlockAlignedDimension(2048), 2048);
+      expect(nearestBlockAlignedDimension(4), 4);
+    });
+
+    test('chooses the nearest block boundary and rounds ties down', () {
+      expect(nearestBlockAlignedDimension(1193), 1192);
+      expect(nearestBlockAlignedDimension(1194), 1192);
+      expect(nearestBlockAlignedDimension(1195), 1196);
+      expect(nearestBlockAlignedDimension(1690), 1688);
+    });
+
+    test('keeps very small dimensions positive and block aligned', () {
+      expect(nearestBlockAlignedDimension(1), 4);
+      expect(nearestBlockAlignedDimension(2), 4);
+      expect(nearestBlockAlignedDimension(3), 4);
+    });
+  });
 }

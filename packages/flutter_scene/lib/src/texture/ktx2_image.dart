@@ -25,6 +25,19 @@ const String kFsSupercompressKey = 'fsSupercompress';
 /// marked textures and the smaller opaque formats otherwise.
 const String kFsAlphaKey = 'fsAlpha';
 
+/// Returns the closest positive dimension accepted by a block-compressed
+/// texture, preferring the smaller value when two multiples are equally near.
+int nearestBlockAlignedDimension(int size, {int blockSize = kBlockDim}) {
+  if (size <= 0) {
+    throw ArgumentError.value(size, 'size', 'must be positive');
+  }
+  if (blockSize <= 0) {
+    throw ArgumentError.value(blockSize, 'blockSize', 'must be positive');
+  }
+  final int rounded = ((size + (blockSize - 1) ~/ 2) ~/ blockSize) * blockSize;
+  return math.max(blockSize, rounded);
+}
+
 /// Whether [texture] was encoded from a source with non-opaque alpha.
 bool ktx2HasAlpha(Ktx2Texture texture) =>
     texture.keyValues.containsKey(kFsAlphaKey);

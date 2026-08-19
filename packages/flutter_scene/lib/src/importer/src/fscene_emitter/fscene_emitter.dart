@@ -683,21 +683,31 @@ LocalId? _buildTexture(
     );
     final decoded = img.decodeImage(encoded);
     if (decoded != null) {
-      final rgba = decoded.convert(numChannels: 4, format: img.Format.uint8);
+      var rgba = decoded.convert(numChannels: 4, format: img.Format.uint8);
+      if (compressTextures) {
+        final targetWidth = nearestBlockAlignedDimension(rgba.width);
+        final targetHeight = nearestBlockAlignedDimension(rgba.height);
+        if (targetWidth != rgba.width || targetHeight != rgba.height) {
+          // GPU block formats require 4x4-aligned dimensions. Rescaling by at
+          // most two texels preserves normalized UVs and avoids padding seams
+          // while keeping every offline model texture compressed.
+          rgba = img.copyResize(
+            rgba,
+            width: targetWidth,
+            height: targetHeight,
+            interpolation: content == TextureContent.data
+                ? img.Interpolation.nearest
+                : img.Interpolation.linear,
+          );
+        }
+      }
       final raw = rgba.getBytes(order: img.ChannelOrder.rgba);
       // sRGB needs no per-role handling here: the engine linearizes sRGB in
       // the fragment shaders (SRGBToLinear on the sampled base color), so
       // every texture uploads as a non-sRGB format regardless of role. The
       // role ([content]) only steers mip downsampling, which must average
       // sRGB color in linear light and renormalize normals.
-      // ASTC 4x4 (the compressed format) requires both dimensions to be a
-      // multiple of the 4x4 block size; a non-aligned compressed texture is
-      // rejected at GPU load and shows a placeholder. Fall back to uncompressed
-      // rgba8 for those.
-      // TODO(texture-compression): pad/rescale to a multiple of 4 (adjusting
-      // UVs) so these can stay compressed.
-      final blockAligned = rgba.width % 4 == 0 && rgba.height % 4 == 0;
-      final compress = compressTextures && blockAligned;
+      final compress = compressTextures;
       final bytes = compress
           ? encodeImageToKtx2Bytes(
               raw,
