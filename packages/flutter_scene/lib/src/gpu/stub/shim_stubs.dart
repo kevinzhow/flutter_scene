@@ -105,6 +105,8 @@ base class Texture {
   int get sliceCount => _stub();
   int get bytesPerTexel => _stub();
   static int fullMipCount(int width, int height) => _stub();
+  int getMipLevelWidth(int mipLevel) => _stub();
+  int getMipLevelHeight(int mipLevel) => _stub();
   int getMipLevelSizeInBytes(int mipLevel) => _stub();
   int getBaseMipLevelSizeInBytes() => _stub();
   void overwrite(ByteData sourceBytes, {int mipLevel = 0, int slice = 0}) =>
@@ -328,7 +330,29 @@ base class CommandBuffer {
     _stub();
   }
   RenderPass createRenderPass(RenderTarget renderTarget) => _stub();
+  void copyBufferToTexture(BufferView source, TextureRegion destination) =>
+      _stub();
   void submit({CompletionCallback? completionCallback}) => _stub();
+}
+
+base class TextureRegion {
+  const TextureRegion(
+    this.texture, {
+    this.x = 0,
+    this.y = 0,
+    this.width = -1,
+    this.height = -1,
+    this.mipLevel = 0,
+    this.slice = 0,
+  });
+
+  final Texture texture;
+  final int x;
+  final int y;
+  final int width;
+  final int height;
+  final int mipLevel;
+  final int slice;
 }
 
 base class RenderPass {
