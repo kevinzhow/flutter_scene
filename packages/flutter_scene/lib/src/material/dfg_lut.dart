@@ -33,13 +33,30 @@ gpu.Texture buildBrdfLutTexture({int size = 64, int sampleCount = 1024}) {
     }
   }
 
+  return buildBrdfLutTextureFromBytes(
+    ByteData.sublistView(halfData),
+    size: size,
+  );
+}
+
+/// Uploads a precomputed square RGBA16F BRDF LUT without repeating the costly
+/// GGX integration in [buildBrdfLutTexture].
+gpu.Texture buildBrdfLutTextureFromBytes(ByteData halfData, {int size = 64}) {
+  final expectedLength = size * size * 4 * 2;
+  if (halfData.lengthInBytes != expectedLength) {
+    throw ArgumentError.value(
+      halfData.lengthInBytes,
+      'halfData',
+      'expected $expectedLength bytes for a ${size}x$size RGBA16F LUT',
+    );
+  }
   final texture = gpu.gpuContext.createTexture(
     gpu.StorageMode.hostVisible,
     size,
     size,
     format: gpu.PixelFormat.r16g16b16a16Float,
   );
-  texture.overwrite(ByteData.sublistView(halfData));
+  texture.overwrite(halfData);
   return texture;
 }
 
