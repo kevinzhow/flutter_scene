@@ -72,13 +72,98 @@ gpu.Texture buildBrdfLutTexture({
     }
   }
 
+  return _uploadBrdfLutTexture(
+    ByteData.sublistView(halfData),
+    width: width,
+    height: size,
+  );
+}
+
+/// Uploads a precomputed RGBA16F DFG LUT without repeating the costly GGX
+/// integration in [buildBrdfLutTexture].
+///
+/// When [ltcHalfData] is provided, its two tile-major LTC tables are combined
+/// with the DFG tile into the same three-tile row-major atlas produced by
+/// [buildBrdfLutTexture].
+gpu.Texture buildBrdfLutTextureFromBytes(
+  ByteData dfgHalfData, {
+  int size = 64,
+  ByteData? ltcHalfData,
+}) {
+  final atlas = composeBrdfLutAtlasBytes(
+    dfgHalfData,
+    size: size,
+    ltcHalfData: ltcHalfData,
+  );
+  return _uploadBrdfLutTexture(
+    atlas,
+    width: ltcHalfData == null ? size : size * 3,
+    height: size,
+  );
+}
+
+/// Combines one DFG tile and, when supplied, two tile-major LTC tables into a
+/// row-major RGBA16F atlas.
+ByteData composeBrdfLutAtlasBytes(
+  ByteData dfgHalfData, {
+  int size = 64,
+  ByteData? ltcHalfData,
+}) {
+  final rowByteLength = size * 4 * 2;
+  final tileByteLength = rowByteLength * size;
+  if (dfgHalfData.lengthInBytes != tileByteLength) {
+    throw ArgumentError.value(
+      dfgHalfData.lengthInBytes,
+      'dfgHalfData',
+      'expected $tileByteLength bytes for a ${size}x$size RGBA16F LUT',
+    );
+  }
+
+  if (ltcHalfData == null) {
+    return dfgHalfData;
+  }
+  final expectedLtcLength = tileByteLength * 2;
+  if (ltcHalfData.lengthInBytes != expectedLtcLength) {
+    throw ArgumentError.value(
+      ltcHalfData.lengthInBytes,
+      'ltcHalfData',
+      'expected $expectedLtcLength bytes for two ${size}x$size RGBA16F LUTs',
+    );
+  }
+
+  final dfgBytes = Uint8List.sublistView(dfgHalfData);
+  final ltcBytes = Uint8List.sublistView(ltcHalfData);
+  final atlasBytes = Uint8List(tileByteLength * 3);
+  for (var y = 0; y < size; y++) {
+    final atlasRow = y * rowByteLength * 3;
+    final dfgRow = y * rowByteLength;
+    atlasBytes.setRange(atlasRow, atlasRow + rowByteLength, dfgBytes, dfgRow);
+    for (var tile = 0; tile < 2; tile++) {
+      final ltcRow = tile * tileByteLength + y * rowByteLength;
+      final atlasTile = atlasRow + (tile + 1) * rowByteLength;
+      atlasBytes.setRange(
+        atlasTile,
+        atlasTile + rowByteLength,
+        ltcBytes,
+        ltcRow,
+      );
+    }
+  }
+  return ByteData.sublistView(atlasBytes);
+}
+
+gpu.Texture _uploadBrdfLutTexture(
+  ByteData halfData, {
+  required int width,
+  required int height,
+}) {
   final texture = gpu.gpuContext.createTexture(
     gpu.StorageMode.hostVisible,
     width,
-    size,
+    height,
     format: gpu.PixelFormat.r16g16b16a16Float,
   );
-  texture.overwrite(ByteData.sublistView(halfData));
+  texture.overwrite(halfData);
   return texture;
 }
 

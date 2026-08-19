@@ -68,6 +68,7 @@ dev_dependencies:
 
 flutter:
   assets:
+    - assets/brdf_lut_rgba16f.bin
     # A bundled sample environment, loadable via EnvironmentMap.fromAssets.
     # (The zero-config default is the procedural EnvironmentMap.studio().)
     - assets/royal_esplanade.png

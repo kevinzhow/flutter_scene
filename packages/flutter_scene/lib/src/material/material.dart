@@ -1,7 +1,7 @@
-import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart' show rootBundle;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_scene/src/gpu/gpu.dart' as gpu;
 import 'package:flutter_scene/src/light.dart';
 import 'package:flutter_scene/src/material/dfg_lut.dart';
@@ -54,6 +54,10 @@ gpu.SamplerOptions? textureSourceSampler(TextureSource? source) =>
 /// winding.
 /// {@category Materials}
 abstract class Material {
+  static const String _brdfLutAssetPath =
+      'packages/flutter_scene/assets/brdf_lut_rgba16f.bin';
+  static const String _ltcAssetPath = 'packages/flutter_scene/assets/ltc.bin';
+
   static gpu.Texture? _whitePlaceholderTexture;
 
   /// Returns a 1×1 opaque-white texture, lazily created on first use.
@@ -138,6 +142,7 @@ abstract class Material {
   }
 
   static gpu.Texture? _brdfLutTexture;
+  static Future<void>? _initializeStaticResources;
   static EnvironmentMap? _defaultEnvironmentMap;
 
   /// Returns the precomputed BRDF lookup texture used by the PBR
@@ -162,23 +167,26 @@ abstract class Material {
     return _defaultEnvironmentMap ??= EnvironmentMap.studio();
   }
 
-  /// Builds the BRDF lookup texture and loads the physical shader variants.
+  /// Loads the precomputed DFG tile, combines it with the bundled LTC tables,
+  /// and loads the physical shader variants.
   ///
   /// Called by the [Scene] constructor; rendering is gated on the returned
   /// [Future] completing. The texture is built once and reused.
-  static Future<void> initializeStaticResources() async {
-    if (_brdfLutTexture == null) {
-      final ltc = await rootBundle.load(
-        'packages/flutter_scene/assets/ltc.bin',
-      );
-      _brdfLutTexture = buildBrdfLutTexture(
-        ltcHalfData: ltc.buffer.asUint16List(
-          ltc.offsetInBytes,
-          ltc.lengthInBytes ~/ 2,
-        ),
-      );
+  static Future<void> initializeStaticResources() =>
+      _initializeStaticResources ??= _loadStaticResources();
+
+  static Future<void> _loadStaticResources() async {
+    try {
+      if (_brdfLutTexture == null) {
+        final dfg = await rootBundle.load(_brdfLutAssetPath);
+        final ltc = await rootBundle.load(_ltcAssetPath);
+        _brdfLutTexture = buildBrdfLutTextureFromBytes(dfg, ltcHalfData: ltc);
+      }
+      await PhysicallyBasedMaterial.initializeStaticResources();
+    } on Object {
+      _initializeStaticResources = null;
+      rethrow;
     }
-    await PhysicallyBasedMaterial.initializeStaticResources();
   }
 
   /// The name of this material, used for identification.
