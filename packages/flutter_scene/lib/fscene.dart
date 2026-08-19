@@ -64,7 +64,9 @@ export 'src/fscene/realize/loader.dart'
         loadFsceneString,
         loadFscenebAsset,
         loadFscenebBytes,
-        loadFscenebBytesAsync;
+        loadFscenebBytesAsync,
+        parseFscenebBytesAsync;
+export 'src/fscene/realize/load_scheduler.dart' show FsceneYieldCallback;
 export 'src/fscene/realize/property_read.dart'
     show readBool, readColor, readDouble, readInt, readString, readVec3;
 export 'src/fscene/realize/realize.dart'

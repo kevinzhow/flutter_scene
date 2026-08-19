@@ -9,6 +9,7 @@ import 'package:scene/scene.dart';
 import 'package:flutter_scene/src/fscene/realize/builtin_codecs.dart';
 import 'package:flutter_scene/src/fscene/realize/component_codec.dart';
 import 'package:flutter_scene/src/fscene/realize/lazy_subtree.dart';
+import 'package:flutter_scene/src/fscene/realize/load_scheduler.dart';
 import 'package:flutter_scene/src/fscene/realize/node_identity.dart';
 import 'package:flutter_scene/src/fscene/realize/resource_realizer.dart';
 import 'package:flutter_scene/src/fscene/realize/skin_animation.dart';
@@ -79,15 +80,40 @@ Future<Node> realizeSceneAsync(
   FsceneComponentRegistry? registry,
   AssetBundle? bundle,
   ResourceRealizer? resources,
+  Duration cooperativeFrameBudget = Duration.zero,
+  FsceneYieldCallback? yieldCallback,
+  int uploadChunkBytes = 256 * 1024,
 }) async {
   assert(
     resources == null || identical(resources.document, document),
     'A shared ResourceRealizer must wrap the realized document',
   );
+  final scheduler = yieldCallback == null
+      ? null
+      : FsceneLoadScheduler(
+          frameBudget: cooperativeFrameBudget,
+          onYield: yieldCallback,
+          uploadChunkBytes: uploadChunkBytes,
+        );
   var realizer = resources;
   if (realizer == null) {
     realizer = ResourceRealizer(document, bundle: bundle);
-    await realizer.preload();
+    await realizer.preload(
+      checkpoint: scheduler?.checkpoint,
+      uploadChunkBytes: scheduler?.uploadChunkBytes ?? uploadChunkBytes,
+    );
+  }
+  if (scheduler != null) {
+    await realizer.prepareCooperatively(
+      checkpoint: scheduler.checkpoint,
+      uploadChunkBytes: scheduler.uploadChunkBytes,
+    );
+    return _realizeWithCooperatively(
+      document,
+      registry ?? defaultComponentRegistry(),
+      realizer,
+      scheduler,
+    );
   }
   return _realizeWith(
     document,
@@ -176,6 +202,86 @@ Node _realizeWith(
   // root (animations resolve their targets by node name within the tree).
   realizeSkinsAndAnimations(document, root, nodes);
 
+  return root;
+}
+
+Future<Node> _realizeWithCooperatively(
+  SceneDocument document,
+  FsceneComponentRegistry reg,
+  ResourceRealizer resources,
+  FsceneLoadScheduler scheduler,
+) async {
+  final context = RealizeContext(document, resources: resources);
+  final nodes = <LocalId, Node>{};
+  context.resolveNode = (id) => nodes[id];
+
+  for (final spec in document.nodes.values) {
+    final node = tagNodeId(
+      Node(name: spec.name)
+        ..layers = spec.layers
+        ..excludeFromWindingParity = spec.excludeFromWindingParity
+        ..visible = spec.visible,
+      spec.id,
+    );
+    applyTransformSpec(node, spec.transform);
+    final instance = spec.instance;
+    if (instance != null) {
+      if (instance.load == LoadPolicy.lazy) {
+        tagLazyInstance(node, instance);
+      } else {
+        debugPrint(
+          'fscene: node ${spec.id} is an unexpanded eager prefab instance; '
+          'run composeScene (or load via loadScene) before realizing',
+        );
+      }
+    }
+    nodes[spec.id] = node;
+    await scheduler.checkpoint();
+  }
+
+  for (final spec in document.nodes.values) {
+    final node = nodes[spec.id]!;
+    for (final childId in spec.children) {
+      final child = nodes[childId];
+      if (child == null) {
+        debugPrint('fscene: node ${spec.id} references missing child $childId');
+      } else {
+        node.add(child);
+      }
+      await scheduler.checkpoint();
+    }
+    for (final componentSpec in spec.components) {
+      final component = reg.realize(componentSpec, context);
+      if (component == null) {
+        debugPrint(
+          'fscene: no codec for component "${componentSpec.type}"; skipping',
+        );
+      } else {
+        node.addComponent(component);
+      }
+      await scheduler.checkpoint();
+    }
+  }
+
+  context.runAfterRealize();
+  await scheduler.checkpoint();
+
+  final root = Node(
+    name: 'root',
+    localTransform: _handednessTransform(document),
+  )..excludeFromWindingParity = true;
+  for (final rootId in document.roots) {
+    final node = nodes[rootId];
+    if (node == null) {
+      debugPrint('fscene: missing root node $rootId');
+    } else {
+      root.add(node);
+    }
+    await scheduler.checkpoint();
+  }
+
+  realizeSkinsAndAnimations(document, root, nodes);
+  await scheduler.checkpoint();
   return root;
 }
 
