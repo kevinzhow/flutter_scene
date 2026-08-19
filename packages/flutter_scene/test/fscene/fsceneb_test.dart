@@ -65,6 +65,17 @@ void main() {
       expect(restored.rootNodes.single.name, 'solo');
     });
 
+    test('async parsing preserves document and payload data', () async {
+      final doc = _sample();
+      final restored = await parseFscenebBytesAsync(writeFsceneb(doc));
+
+      expect(restored.documentId, doc.documentId);
+      expect(restored.rootNodes.single.name, 'world');
+      for (final entry in doc.payloads.entries) {
+        expect(restored.payload(entry.key)?.bytes, equals(entry.value.bytes));
+      }
+    });
+
     test('output is deterministic for a given document', () {
       final doc = _sample();
       expect(writeFsceneb(doc), equals(writeFsceneb(doc)));

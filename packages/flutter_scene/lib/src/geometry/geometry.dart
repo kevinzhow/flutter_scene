@@ -392,6 +392,35 @@ abstract class Geometry {
     }
   }
 
+  /// Cooperative counterpart to [uploadVertexData]. Large host-to-GPU copies
+  /// are split into [chunkBytes] pieces and [checkpoint] is called between
+  /// them so a loader can keep Flutter frames moving.
+  @internal
+  Future<void> uploadVertexDataCooperatively(
+    ByteData vertices,
+    int vertexCount,
+    ByteData? indices, {
+    required Future<void> Function() checkpoint,
+    required int chunkBytes,
+    gpu.IndexType indexType = gpu.IndexType.int16,
+  }) async {
+    _cpuVertices = vertices;
+    _cpuIndices = indices;
+
+    await _uploadStreamsCooperatively(
+      _vertexStreamBytes(vertices, vertexCount),
+      vertexCount,
+      indices,
+      indexType,
+      checkpoint: checkpoint,
+      chunkBytes: chunkBytes,
+    );
+
+    if (_localBounds == null && vertexCount > 0 && _autoScanBoundsOnUpload) {
+      _scanLocalBoundsFromVertices(vertices, vertexCount);
+    }
+  }
+
   /// Packs [streams] (one tightly packed buffer per vertex slot) and any
   /// [indices] back-to-back into a single host-visible [gpu.DeviceBuffer],
   /// binding the streams via [setVertexStreams] and the indices via
@@ -455,6 +484,90 @@ abstract class Geometry {
     }
     if (totalBytes > 0) {
       deviceBuffer.flush(offsetInBytes: baseOffset, lengthInBytes: totalBytes);
+    }
+  }
+
+  Future<void> _uploadStreamsCooperatively(
+    List<ByteData> streams,
+    int vertexCount,
+    ByteData? indices,
+    gpu.IndexType indexType, {
+    required Future<void> Function() checkpoint,
+    required int chunkBytes,
+  }) async {
+    var vertexBytes = 0;
+    for (final stream in streams) {
+      vertexBytes += stream.lengthInBytes;
+    }
+
+    final totalBytes = vertexBytes + (indices?.lengthInBytes ?? 0);
+    final gpu.DeviceBuffer deviceBuffer = gpu.gpuContext.createDeviceBuffer(
+      gpu.StorageMode.hostVisible,
+      totalBytes,
+    );
+    await checkpoint();
+
+    var offset = 0;
+    final views = <gpu.BufferView>[];
+    for (final stream in streams) {
+      await _overwriteCooperatively(
+        deviceBuffer,
+        stream,
+        destinationOffsetInBytes: offset,
+        chunkBytes: chunkBytes,
+        checkpoint: checkpoint,
+      );
+      views.add(
+        gpu.BufferView(
+          deviceBuffer,
+          offsetInBytes: offset,
+          lengthInBytes: stream.lengthInBytes,
+        ),
+      );
+      offset += stream.lengthInBytes;
+    }
+    setVertexStreams(views, vertexCount);
+
+    if (indices != null) {
+      await _overwriteCooperatively(
+        deviceBuffer,
+        indices,
+        destinationOffsetInBytes: offset,
+        chunkBytes: chunkBytes,
+        checkpoint: checkpoint,
+      );
+      setIndices(
+        gpu.BufferView(
+          deviceBuffer,
+          offsetInBytes: offset,
+          lengthInBytes: indices.lengthInBytes,
+        ),
+        indexType,
+      );
+    }
+    if (totalBytes > 0) {
+      deviceBuffer.flush(lengthInBytes: totalBytes);
+    }
+  }
+
+  Future<void> _overwriteCooperatively(
+    gpu.DeviceBuffer destination,
+    ByteData source, {
+    required int destinationOffsetInBytes,
+    required int chunkBytes,
+    required Future<void> Function() checkpoint,
+  }) async {
+    for (var offset = 0; offset < source.lengthInBytes; offset += chunkBytes) {
+      final remaining = source.lengthInBytes - offset;
+      final length = remaining < chunkBytes ? remaining : chunkBytes;
+      final uploaded = destination.overwrite(
+        ByteData.sublistView(source, offset, offset + length),
+        destinationOffsetInBytes: destinationOffsetInBytes + offset,
+      );
+      if (!uploaded) {
+        throw StateError('Failed to upload a geometry buffer chunk');
+      }
+      await checkpoint();
     }
   }
 
@@ -1070,6 +1183,48 @@ class UnskinnedGeometry extends Geometry {
       indices,
       indexType,
       null,
+    );
+    setRaycastAttributes(
+      positions: Float32List.sublistView(streams.position),
+      texCoords: Float32List.sublistView(streams.texCoord),
+      texCoords1: Float32List.sublistView(streams.texCoord1),
+      normals: Float32List.sublistView(streams.normal),
+      colors: Float32List.sublistView(streams.color),
+      tangents: Float32List.sublistView(streams.tangent),
+      indices: indices,
+    );
+    if (localBounds == null && vertexCount > 0) {
+      scanLocalBoundsFromPositions(
+        Float32List.sublistView(streams.position),
+        vertexCount,
+      );
+    }
+  }
+
+  /// Cooperative counterpart to [uploadUnskinnedAttributeStreams].
+  @internal
+  Future<void> uploadUnskinnedAttributeStreamsCooperatively(
+    UnskinnedAttributeStreams streams,
+    int vertexCount, {
+    required Future<void> Function() checkpoint,
+    required int chunkBytes,
+    ByteData? indices,
+    gpu.IndexType indexType = gpu.IndexType.int16,
+  }) async {
+    await _uploadStreamsCooperatively(
+      [
+        ByteData.sublistView(streams.position),
+        ByteData.sublistView(streams.normal),
+        ByteData.sublistView(streams.texCoord),
+        ByteData.sublistView(streams.texCoord1),
+        ByteData.sublistView(streams.color),
+        ByteData.sublistView(streams.tangent),
+      ],
+      vertexCount,
+      indices,
+      indexType,
+      checkpoint: checkpoint,
+      chunkBytes: chunkBytes,
     );
     setRaycastAttributes(
       positions: Float32List.sublistView(streams.position),

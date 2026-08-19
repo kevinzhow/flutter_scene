@@ -27,6 +27,7 @@ import 'package:flutter_scene/src/material/physically_based_material.dart';
 import 'package:flutter_scene/src/material/preprocessed_material.dart';
 import 'package:flutter_scene/src/material/unlit_material.dart';
 import 'package:flutter_scene/src/texture/compressed_texture.dart';
+import 'package:flutter_scene/src/texture/cooperative_texture_upload.dart';
 import 'package:flutter_scene/src/render/mip_sampling_probe.dart';
 import 'package:flutter_scene/src/texture/mipmap.dart';
 import 'package:flutter_scene/src/texture/mipmap_async.dart';
@@ -82,6 +83,7 @@ class ResourceRealizer {
   final FmatMaterialLoader? fmatMaterialLoader;
 
   final Map<LocalId, Geometry> _geometries = {};
+  final Map<LocalId, Future<Geometry>> _cooperativeGeometryLoads = {};
   final Map<LocalId, Material> _materials = {};
   final Map<LocalId, gpu.Texture> _textures = {};
   final Map<LocalId, EnvironmentSettings> _environments = {};
@@ -205,6 +207,45 @@ class ResourceRealizer {
     }
   }
 
+  Future<Geometry> _geometryCooperatively(
+    LocalId id, {
+    required Future<void> Function() checkpoint,
+    required int uploadChunkBytes,
+  }) {
+    final existing = _geometries[id];
+    if (existing != null) {
+      return Future<Geometry>.value(existing);
+    }
+    return _cooperativeGeometryLoads.putIfAbsent(id, () async {
+      final built = await _buildGeometryOrPlaceholderCooperatively(
+        id,
+        checkpoint: checkpoint,
+        uploadChunkBytes: uploadChunkBytes,
+      );
+      return _geometries[id] = tagResourceOrigin(built, document, id);
+    });
+  }
+
+  Future<Geometry> _buildGeometryOrPlaceholderCooperatively(
+    LocalId id, {
+    required Future<void> Function() checkpoint,
+    required int uploadChunkBytes,
+  }) async {
+    try {
+      return await _buildGeometryCooperatively(
+        id,
+        checkpoint: checkpoint,
+        uploadChunkBytes: uploadChunkBytes,
+      );
+    } on FsceneFormatException catch (error) {
+      debugPrint(
+        'fscene: geometry $id could not be realized ($error); '
+        'using a placeholder',
+      );
+      return CuboidGeometry(Vector3.all(0.25));
+    }
+  }
+
   /// The live material for resource [id], realized and memoized on first use.
   Material material(LocalId id) =>
       _materials[id] ??= tagResourceOrigin(_buildMaterial(id), document, id);
@@ -281,33 +322,68 @@ class ResourceRealizer {
   /// Set [includeEnvironments] false to skip realizing [EnvironmentResource]s
   /// (which build GPU prefilter cubes, the expensive part). The editor uses this
   /// to re-realize just a changed material without re-baking environments.
-  Future<void> preload({bool includeEnvironments = true}) async {
+  Future<void> preload({
+    bool includeEnvironments = true,
+    Future<void> Function()? checkpoint,
+    int uploadChunkBytes = 256 * 1024,
+  }) async {
     // Textures first: an fmat material's parameter overrides may reference a
     // texture resource, which must be decoded before the override resolves it.
-    final textures = <Future<void>>[];
-    for (final resource in document.resources.values) {
-      // Every texture preloads, not only the ones the sync path cannot do at
-      // all: an rgba8 payload realizes synchronously but builds its mip chain
-      // on the calling thread, and preloading moves that off it. Entries
-      // carried over by [adoptUnchanged] are already live.
-      if (resource is TextureResource && !_textures.containsKey(resource.id)) {
-        textures.add(_preloadTexture(resource));
+    if (checkpoint == null) {
+      final textures = <Future<void>>[];
+      for (final resource in document.resources.values) {
+        // Every texture preloads, not only the ones the sync path cannot do at
+        // all: an rgba8 payload realizes synchronously but builds its mip chain
+        // on the calling thread, and preloading moves that off it. Entries
+        // carried over by [adoptUnchanged] are already live.
+        if (resource is TextureResource &&
+            !_textures.containsKey(resource.id)) {
+          textures.add(_preloadTexture(resource));
+        }
       }
-    }
-    await Future.wait(textures);
-
-    final materials = <Future<void>>[];
-    for (final resource in document.resources.values) {
-      if (resource is MaterialResource &&
-          !_materials.containsKey(resource.id)) {
-        if (resource.type == 'fmat') {
-          materials.add(_preloadFmat(resource));
-        } else if (resource.type == 'physical') {
-          materials.add(_preloadPhysical(resource));
+      await Future.wait(textures);
+    } else {
+      for (final resource in document.resources.values) {
+        if (resource is TextureResource &&
+            !_textures.containsKey(resource.id)) {
+          await _preloadTexture(
+            resource,
+            checkpoint: checkpoint,
+            uploadChunkBytes: uploadChunkBytes,
+          );
+          await checkpoint();
         }
       }
     }
-    await Future.wait(materials);
+
+    if (checkpoint == null) {
+      final materials = <Future<void>>[];
+      for (final resource in document.resources.values) {
+        if (resource is MaterialResource &&
+            !_materials.containsKey(resource.id)) {
+          if (resource.type == 'fmat') {
+            materials.add(_preloadFmat(resource));
+          } else if (resource.type == 'physical') {
+            materials.add(_preloadPhysical(resource));
+          }
+        }
+      }
+      await Future.wait(materials);
+    } else {
+      for (final resource in document.resources.values) {
+        if (resource is MaterialResource &&
+            !_materials.containsKey(resource.id)) {
+          if (resource.type == 'fmat') {
+            await _preloadFmat(resource);
+          } else if (resource.type == 'physical') {
+            await _preloadPhysical(resource);
+          } else {
+            continue;
+          }
+          await checkpoint();
+        }
+      }
+    }
 
     // Environments are GPU-bound and async (they build prefilter cubes and may
     // load image assets), so realize them here and cache the result for the
@@ -338,14 +414,55 @@ class ResourceRealizer {
           document,
           resource.id,
         );
+        await checkpoint?.call();
       }
     }
   }
 
-  Future<void> _preloadTexture(TextureResource res) async {
+  /// Realizes synchronous resources in small batches before node components
+  /// reference them, allowing large geometry uploads to yield between chunks.
+  @internal
+  Future<void> prepareCooperatively({
+    required Future<void> Function() checkpoint,
+    required int uploadChunkBytes,
+  }) async {
+    for (final resource in document.resources.values) {
+      if (resource is TextureResource && !_textures.containsKey(resource.id)) {
+        texture(resource.id);
+        await checkpoint();
+      }
+    }
+    for (final resource in document.resources.values) {
+      if (resource is MaterialResource &&
+          !_materials.containsKey(resource.id)) {
+        material(resource.id);
+        await checkpoint();
+      }
+    }
+    for (final resource in document.resources.values) {
+      if (resource is GeometryResource) {
+        await _geometryCooperatively(
+          resource.id,
+          checkpoint: checkpoint,
+          uploadChunkBytes: uploadChunkBytes,
+        );
+        await checkpoint();
+      }
+    }
+  }
+
+  Future<void> _preloadTexture(
+    TextureResource res, {
+    Future<void> Function()? checkpoint,
+    int uploadChunkBytes = 256 * 1024,
+  }) async {
     try {
       _textures[res.id] = tagResourceOrigin(
-        await _loadTextureAsync(res),
+        await _loadTextureAsync(
+          res,
+          checkpoint: checkpoint,
+          uploadChunkBytes: uploadChunkBytes,
+        ),
         document,
         res.id,
       );
@@ -355,7 +472,11 @@ class ResourceRealizer {
     }
   }
 
-  Future<gpu.Texture> _loadTextureAsync(TextureResource res) async {
+  Future<gpu.Texture> _loadTextureAsync(
+    TextureResource res, {
+    Future<void> Function()? checkpoint,
+    required int uploadChunkBytes,
+  }) async {
     final content = textureContentFromName(res.content);
     final asset = res.asset;
     if (asset != null) {
@@ -363,14 +484,23 @@ class ResourceRealizer {
       // `imported/`); fall back to the asset bundle for in-bundle assets.
       final loaded = await textureLoader?.call(asset);
       final image = loaded ?? await imageFromAsset(asset.key, bundle: bundle);
-      return _mippedTextureFromImage(image, content);
+      return _mippedTextureFromImage(
+        image,
+        content,
+        checkpoint: checkpoint,
+        uploadChunkBytes: uploadChunkBytes,
+      );
     }
     final payload = document.payload(res.payload!);
     final bytes = _payloadBytes(res.payload!, 'image');
     // KTX2 block payloads carry their own mip chain and transcode off the main
     // isolate; the rest build one here, also off the main isolate.
     if (payload?.format == 'ktx2') {
-      return gpuTextureFromKtx2Async(bytes);
+      return gpuTextureFromKtx2Async(
+        bytes,
+        checkpoint: checkpoint,
+        uploadChunkBytes: uploadChunkBytes,
+      );
     }
     if (payload?.format == 'rgba8') {
       final width = payload!.width;
@@ -385,17 +515,26 @@ class ResourceRealizer {
         width,
         height,
         content,
+        checkpoint: checkpoint,
+        uploadChunkBytes: uploadChunkBytes,
       );
     }
-    return _mippedTextureFromImage(await imageFromBytes(bytes), content);
+    return _mippedTextureFromImage(
+      await imageFromBytes(bytes),
+      content,
+      checkpoint: checkpoint,
+      uploadChunkBytes: uploadChunkBytes,
+    );
   }
 
   // Decodes [image] to straight-alpha RGBA and uploads it with a mip chain
   // built off the main isolate.
   Future<gpu.Texture> _mippedTextureFromImage(
     ui.Image image,
-    TextureContent content,
-  ) async {
+    TextureContent content, {
+    Future<void> Function()? checkpoint,
+    required int uploadChunkBytes,
+  }) async {
     final bytes = await image.toByteData(
       format: ui.ImageByteFormat.rawStraightRgba,
     );
@@ -403,10 +542,12 @@ class ResourceRealizer {
       throw FsceneFormatException('Failed to read RGBA data from an image');
     }
     return _mippedTexture(
-      bytes.buffer.asUint8List(),
+      Uint8List.sublistView(bytes),
       image.width,
       image.height,
       content,
+      checkpoint: checkpoint,
+      uploadChunkBytes: uploadChunkBytes,
     );
   }
 
@@ -414,14 +555,39 @@ class ResourceRealizer {
     Uint8List pixels,
     int width,
     int height,
-    TextureContent content,
-  ) async => uploadMipLevels(
-    mipChainsAreSampled
+    TextureContent content, {
+    Future<void> Function()? checkpoint,
+    required int uploadChunkBytes,
+  }) async {
+    final levels = mipChainsAreSampled
         ? await generateMipChainAsync(pixels, width, height, content)
-        : <MipLevel>[MipLevel(width, height, pixels)],
-    width,
-    height,
-  );
+        : <MipLevel>[MipLevel(width, height, pixels)];
+    if (checkpoint == null) {
+      return uploadMipLevels(levels, width, height);
+    }
+
+    final maxLevels = gpu.Texture.fullMipCount(width, height);
+    final capped = levels.length > maxLevels
+        ? levels.sublist(0, maxLevels)
+        : levels;
+    final texture = gpu.gpuContext.createTexture(
+      gpu.StorageMode.devicePrivate,
+      width,
+      height,
+      mipLevelCount: capped.length,
+    );
+    for (var level = 0; level < capped.length; level++) {
+      await uploadTextureCooperatively(
+        texture: texture,
+        bytes: ByteData.sublistView(capped[level].pixels),
+        mipLevel: level,
+        slice: 0,
+        maxChunkBytes: uploadChunkBytes,
+        checkpoint: checkpoint,
+      );
+    }
+    return texture;
+  }
 
   Future<void> _preloadFmat(MaterialResource res) async {
     final asset = res.asset;
@@ -502,6 +668,26 @@ class ResourceRealizer {
     final procedural = res.procedural;
     if (procedural != null) return _buildProcedural(procedural);
     return _buildPayloadGeometry(res);
+  }
+
+  Future<Geometry> _buildGeometryCooperatively(
+    LocalId id, {
+    required Future<void> Function() checkpoint,
+    required int uploadChunkBytes,
+  }) async {
+    final res = document.resource(id);
+    if (res is! GeometryResource) {
+      throw FsceneFormatException('Resource $id is not a geometry');
+    }
+    final procedural = res.procedural;
+    if (procedural != null) {
+      return _buildProcedural(procedural);
+    }
+    return _buildPayloadGeometryCooperatively(
+      res,
+      checkpoint: checkpoint,
+      uploadChunkBytes: uploadChunkBytes,
+    );
   }
 
   /// Builds a live geometry from a resource's payload chunks, matching how
@@ -626,6 +812,136 @@ class ResourceRealizer {
         vertexCount,
         indexBytes,
         indexType: indexType,
+      );
+    }
+    geometry.primitiveType = _topology(res.topology);
+    return geometry;
+  }
+
+  Future<Geometry> _buildPayloadGeometryCooperatively(
+    GeometryResource res, {
+    required Future<void> Function() checkpoint,
+    required int uploadChunkBytes,
+  }) async {
+    final vertexId = res.vertices;
+    if (vertexId == null) {
+      throw FsceneFormatException(
+        'Geometry ${res.id} has neither a procedural descriptor nor a vertex '
+        'payload',
+      );
+    }
+    final vertexBytes = _payloadBytes(vertexId, 'vertex');
+    final vertexPayload = document.payload(vertexId)!;
+    final layout = vertexPayload.layout;
+    late final bool soa;
+    late final bool skinned;
+    late final bool legacy;
+    late final int perVertexBytes;
+    if (layout == InterleavedLayoutAdapter.unskinnedSoaLayout) {
+      soa = true;
+      skinned = false;
+      legacy = false;
+      perVertexBytes = kUnskinnedPerVertexSize;
+    } else if (layout == InterleavedLayoutAdapter.unskinnedInterleavedLayout) {
+      soa = false;
+      skinned = false;
+      legacy = false;
+      perVertexBytes = kUnskinnedPerVertexSize;
+    } else if (layout == InterleavedLayoutAdapter.skinnedLayout) {
+      soa = false;
+      skinned = true;
+      legacy = false;
+      perVertexBytes = kSkinnedPerVertexSize;
+    } else if (layout == 'unskinned_soa') {
+      soa = true;
+      skinned = false;
+      legacy = true;
+      perVertexBytes = InterleavedLayoutAdapter.legacyUnskinnedVertexBytes;
+    } else if (layout == 'skinned') {
+      soa = false;
+      skinned = true;
+      legacy = true;
+      perVertexBytes = InterleavedLayoutAdapter.legacySkinnedVertexBytes;
+    } else if (layout == 'unskinned' || layout == null) {
+      soa = false;
+      skinned = false;
+      legacy = true;
+      perVertexBytes = InterleavedLayoutAdapter.legacyUnskinnedVertexBytes;
+    } else {
+      throw FsceneFormatException(
+        'Geometry ${res.id} uses unknown vertex layout "$layout"',
+      );
+    }
+    if (vertexBytes.lengthInBytes % perVertexBytes != 0) {
+      throw FsceneFormatException(
+        'Geometry ${res.id} vertex payload has ${vertexBytes.lengthInBytes} '
+        'bytes, which is not divisible by its $perVertexBytes-byte layout',
+      );
+    }
+    final vertexCount = vertexBytes.lengthInBytes ~/ perVertexBytes;
+    final Geometry geometry = skinned ? SkinnedGeometry() : UnskinnedGeometry();
+
+    ByteData? indexBytes;
+    var indexType = gpu.IndexType.int16;
+    final indexId = res.indices;
+    if (indexId != null) {
+      indexBytes = ByteData.sublistView(_payloadBytes(indexId, 'index'));
+      indexType = document.payload(indexId)!.format == 'uint32'
+          ? gpu.IndexType.int32
+          : gpu.IndexType.int16;
+    }
+
+    final bounds = res.bounds;
+    if (bounds != null) {
+      final aabb = Aabb3.minMax(bounds.min.clone(), bounds.max.clone());
+      geometry.setLocalBounds(aabb, _circumscribedSphere(aabb));
+    }
+
+    if (legacy && soa) {
+      await (geometry as UnskinnedGeometry)
+          .uploadUnskinnedAttributeStreamsCooperatively(
+            InterleavedLayoutAdapter.upgradeLegacyUnskinnedSoa(
+              vertexBytes,
+              vertexCount,
+            ),
+            vertexCount,
+            indices: indexBytes,
+            indexType: indexType,
+            checkpoint: checkpoint,
+            chunkBytes: uploadChunkBytes,
+          );
+    } else if (soa) {
+      await (geometry as UnskinnedGeometry)
+          .uploadUnskinnedAttributeStreamsCooperatively(
+            InterleavedLayoutAdapter.sliceUnskinnedStreams(
+              vertexBytes,
+              vertexCount,
+            ),
+            vertexCount,
+            indices: indexBytes,
+            indexType: indexType,
+            checkpoint: checkpoint,
+            chunkBytes: uploadChunkBytes,
+          );
+    } else {
+      final upgraded = legacy
+          ? skinned
+                ? InterleavedLayoutAdapter.upgradeLegacySkinnedInterleaved(
+                    ByteData.sublistView(vertexBytes),
+                    vertexCount,
+                  )
+                : InterleavedLayoutAdapter.upgradeLegacyUnskinnedInterleaved(
+                    ByteData.sublistView(vertexBytes),
+                    vertexCount,
+                  )
+          : vertexBytes;
+      await geometry.uploadVertexDataCooperatively(
+        ByteData.sublistView(upgraded),
+        vertexCount,
+        indexBytes,
+        indexType: indexType,
+        checkpoint: checkpoint,
+        chunkBytes: uploadChunkBytes,
       );
     }
     geometry.primitiveType = _topology(res.topology);

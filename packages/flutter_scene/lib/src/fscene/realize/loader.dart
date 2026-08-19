@@ -1,9 +1,12 @@
+import 'dart:isolate';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart' show AssetBundle, rootBundle;
 
 import 'package:scene/scene.dart';
 import 'package:flutter_scene/src/fscene/realize/component_codec.dart';
+import 'package:flutter_scene/src/fscene/realize/load_scheduler.dart';
 import 'package:flutter_scene/src/fscene/realize/realize.dart';
 import 'package:flutter_scene/src/node.dart';
 
@@ -27,12 +30,18 @@ Future<Node> loadFsceneAsset(
   String assetPath, {
   FsceneComponentRegistry? registry,
   AssetBundle? bundle,
+  Duration cooperativeFrameBudget = Duration.zero,
+  FsceneYieldCallback? yieldCallback,
+  int uploadChunkBytes = 256 * 1024,
 }) async {
   final source = await (bundle ?? rootBundle).loadString(assetPath);
   return realizeSceneAsync(
     readFscene(source),
     registry: registry,
     bundle: bundle,
+    cooperativeFrameBudget: cooperativeFrameBudget,
+    yieldCallback: yieldCallback,
+    uploadChunkBytes: uploadChunkBytes,
   );
 }
 
@@ -53,7 +62,37 @@ Future<Node> loadFscenebBytesAsync(
   Uint8List bytes, {
   FsceneComponentRegistry? registry,
   AssetBundle? bundle,
-}) => realizeSceneAsync(readFsceneb(bytes), registry: registry, bundle: bundle);
+  bool backgroundParse = false,
+  Duration cooperativeFrameBudget = Duration.zero,
+  FsceneYieldCallback? yieldCallback,
+  int uploadChunkBytes = 256 * 1024,
+}) async {
+  final document = backgroundParse
+      ? await parseFscenebBytesAsync(bytes)
+      : readFsceneb(bytes);
+  return realizeSceneAsync(
+    document,
+    registry: registry,
+    bundle: bundle,
+    cooperativeFrameBudget: cooperativeFrameBudget,
+    yieldCallback: yieldCallback,
+    uploadChunkBytes: uploadChunkBytes,
+  );
+}
+
+/// Parses a binary scene away from the UI isolate on native platforms.
+///
+/// The web fallback remains synchronous because Dart web isolates do not
+/// provide a worker-backed [Isolate.run] implementation.
+Future<SceneDocument> parseFscenebBytesAsync(Uint8List bytes) async {
+  if (kIsWeb) {
+    return readFsceneb(bytes);
+  }
+  final transferable = TransferableTypedData.fromList(<TypedData>[bytes]);
+  return Isolate.run(() {
+    return readFsceneb(transferable.materialize().asUint8List());
+  });
+}
 
 /// Loads a `.fsceneb` binary asset by [assetPath] and realizes it into a live
 /// node graph, loading any external assets / `fmat` materials it references.
@@ -64,6 +103,10 @@ Future<Node> loadFscenebAsset(
   String assetPath, {
   FsceneComponentRegistry? registry,
   AssetBundle? bundle,
+  bool backgroundParse = false,
+  Duration cooperativeFrameBudget = Duration.zero,
+  FsceneYieldCallback? yieldCallback,
+  int uploadChunkBytes = 256 * 1024,
 }) async {
   final resolvedBundle = bundle ?? rootBundle;
   final data = await resolvedBundle.load(assetPath);
@@ -71,5 +114,9 @@ Future<Node> loadFscenebAsset(
     data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
     registry: registry,
     bundle: bundle,
+    backgroundParse: backgroundParse,
+    cooperativeFrameBudget: cooperativeFrameBudget,
+    yieldCallback: yieldCallback,
+    uploadChunkBytes: uploadChunkBytes,
   );
 }
