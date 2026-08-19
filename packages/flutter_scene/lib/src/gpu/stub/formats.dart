@@ -70,6 +70,10 @@ enum PixelFormat {
         return false;
     }
   }
+
+  int get blockWidth => _stub();
+  int get blockHeight => _stub();
+  int get bytesPerBlock => _stub();
 }
 
 /// Hardware families for block-compressed texture support.
@@ -153,6 +157,4 @@ enum TextureType {
 
 enum StencilFace { both, front, back }
 
-enum CompletionStatus { successful, error }
-
-typedef CompletionCallback = void Function(CompletionStatus status);
+typedef CompletionCallback<T> = void Function(bool success);

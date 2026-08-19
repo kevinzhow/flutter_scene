@@ -23,6 +23,7 @@ import 'package:flutter_scene/src/texture/block/transcode_astc.dart';
 import 'package:flutter_scene/src/texture/block/transcode_bc1.dart';
 import 'package:flutter_scene/src/texture/block/transcode_bc3.dart';
 import 'package:flutter_scene/src/texture/block/transcode_etc2.dart';
+import 'package:flutter_scene/src/texture/cooperative_texture_upload.dart';
 import 'package:flutter_scene/src/texture/ktx2/ktx2.dart';
 import 'package:flutter_scene/src/texture/ktx2_image.dart';
 
@@ -52,7 +53,11 @@ typedef _Prepared = ({List<Uint8List> levels, int mode, int width, int height});
 /// Reads a flutter_scene KTX2 file from [bytes], transcodes it on a background
 /// isolate, and uploads the result. Use this from async load paths so large
 /// textures do not block the UI.
-Future<gpu.Texture> gpuTextureFromKtx2Async(Uint8List bytes) async {
+Future<gpu.Texture> gpuTextureFromKtx2Async(
+  Uint8List bytes, {
+  Future<void> Function()? checkpoint,
+  int uploadChunkBytes = 256 * 1024,
+}) async {
   _logFamiliesOnce();
   final mode = _selectMode();
   final mips = uploadableMipChains;
@@ -61,7 +66,14 @@ Future<gpu.Texture> gpuTextureFromKtx2Async(Uint8List bytes) async {
     mode: mode,
     mips: mips,
   ));
-  return _upload(prepared);
+  if (checkpoint == null) {
+    return _upload(prepared);
+  }
+  return _uploadCooperatively(
+    prepared,
+    checkpoint: checkpoint,
+    uploadChunkBytes: uploadChunkBytes,
+  );
 }
 
 /// Synchronous variant: transcodes on the calling (usually main) thread. Heavy
@@ -152,36 +164,63 @@ _Prepared _prepare(Ktx2Texture texture, int mode, {required bool mips}) {
 
 /// Uploads prepared level bytes to a GPU texture. Must run on the main thread.
 gpu.Texture _upload(_Prepared p) {
-  final gpu.Texture texture;
-  if (p.mode == _modeRgba8) {
-    texture = gpu.gpuContext.createTexture(
-      gpu.StorageMode.hostVisible,
-      p.width,
-      p.height,
-      mipLevelCount: p.levels.length,
-    );
-  } else {
-    final format = switch (p.mode) {
-      _modeBc1 => gpu.PixelFormat.bc1RGBAUNormInt,
-      _modeBc3 => gpu.PixelFormat.bc3RGBAUNormInt,
-      _modeEtc2 => gpu.PixelFormat.etc2RGB8UNormInt,
-      _modeEtc2Rgba => gpu.PixelFormat.etc2RGBA8UNormInt,
-      _ => gpu.PixelFormat.astc4x4LDR,
-    };
-    texture = gpu.gpuContext.createTexture(
-      gpu.StorageMode.hostVisible,
-      p.width,
-      p.height,
-      format: format,
-      mipLevelCount: p.levels.length,
-      enableRenderTargetUsage: false,
-      enableShaderWriteUsage: false,
-    );
-  }
+  final gpu.Texture texture = _allocateTexture(p);
   for (var level = 0; level < p.levels.length; level++) {
     texture.overwrite(ByteData.sublistView(p.levels[level]), mipLevel: level);
   }
   return texture;
+}
+
+Future<gpu.Texture> _uploadCooperatively(
+  _Prepared p, {
+  required Future<void> Function() checkpoint,
+  required int uploadChunkBytes,
+}) async {
+  final gpu.Texture texture = _allocateTexture(
+    p,
+    storageMode: gpu.StorageMode.devicePrivate,
+  );
+  for (var level = 0; level < p.levels.length; level++) {
+    await uploadTextureCooperatively(
+      texture: texture,
+      bytes: ByteData.sublistView(p.levels[level]),
+      mipLevel: level,
+      slice: 0,
+      maxChunkBytes: uploadChunkBytes,
+      checkpoint: checkpoint,
+    );
+  }
+  return texture;
+}
+
+gpu.Texture _allocateTexture(
+  _Prepared p, {
+  gpu.StorageMode storageMode = gpu.StorageMode.hostVisible,
+}) {
+  if (p.mode == _modeRgba8) {
+    return gpu.gpuContext.createTexture(
+      storageMode,
+      p.width,
+      p.height,
+      mipLevelCount: p.levels.length,
+    );
+  }
+  final format = switch (p.mode) {
+    _modeBc1 => gpu.PixelFormat.bc1RGBAUNormInt,
+    _modeBc3 => gpu.PixelFormat.bc3RGBAUNormInt,
+    _modeEtc2 => gpu.PixelFormat.etc2RGB8UNormInt,
+    _modeEtc2Rgba => gpu.PixelFormat.etc2RGBA8UNormInt,
+    _ => gpu.PixelFormat.astc4x4LDR,
+  };
+  return gpu.gpuContext.createTexture(
+    storageMode,
+    p.width,
+    p.height,
+    format: format,
+    mipLevelCount: p.levels.length,
+    enableRenderTargetUsage: false,
+    enableShaderWriteUsage: false,
+  );
 }
 
 bool _logged = false;
