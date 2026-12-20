@@ -118,13 +118,16 @@ bool installFlutterSceneHost() {
       ),
     );
   };
-  base.hostPlatformResolver = () => switch (defaultTargetPlatform) {
-    TargetPlatform.android => base.HostPlatform.android,
-    TargetPlatform.fuchsia => base.HostPlatform.fuchsia,
-    TargetPlatform.iOS => base.HostPlatform.iOS,
-    TargetPlatform.linux => base.HostPlatform.linux,
-    TargetPlatform.macOS => base.HostPlatform.macOS,
-    TargetPlatform.windows => base.HostPlatform.windows,
+  // Matched by name: the OpenHarmony Flutter SDK adds TargetPlatform.ohos,
+  // which an exhaustive enum switch would not compile against. HarmonyOS
+  // runs the same mobile GPU stack as Android, so it takes the Android paths.
+  base.hostPlatformResolver = () => switch (defaultTargetPlatform.name) {
+    'fuchsia' => base.HostPlatform.fuchsia,
+    'iOS' => base.HostPlatform.iOS,
+    'linux' => base.HostPlatform.linux,
+    'macOS' => base.HostPlatform.macOS,
+    'windows' => base.HostPlatform.windows,
+    _ => base.HostPlatform.android,
   };
   return true;
 }
