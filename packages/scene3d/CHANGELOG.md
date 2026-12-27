@@ -1,3 +1,7 @@
+## Unreleased
+
+* `Scene.drawsDisplayColors` draws a scene whose materials write display colors straight into each view's output, with no floating-point target and no pass after the scene pass.
+
 ## 0.25.0
 
 * `CustomGeometry.onBind` supplies vertex uniforms for each draw and camera, including meshes that share a material.

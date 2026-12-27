@@ -742,6 +742,20 @@ base class Scene implements SceneGraph {
         gpu.gpuContext.doesSupportOffscreenMSAA;
   }
 
+  /// Whether materials write the colors the display shows, so the scene pass
+  /// draws straight into each view's output. Defaults to false.
+  ///
+  /// For scenes whose [ShaderMaterial]s do their own tone mapping and
+  /// encoding. Nothing runs after the scene pass then: no exposure, tone
+  /// mapping, color grading, bloom, or other post-processing, no custom
+  /// render passes, and no anti-aliasing except [AntiAliasingMode.msaa].
+  /// That saves the floating-point target and the full-screen passes that
+  /// read it, and translucent draws blend in the output's own format.
+  ///
+  /// A [RenderTexture] with [RenderTexture.linearColor] keeps its values and
+  /// is drawn without its final copy.
+  bool drawsDisplayColors = false;
+
   double _renderScale = 1.0;
 
   /// Scales the resolution screen views render at, relative to the
@@ -4953,6 +4967,13 @@ base class Scene implements SceneGraph {
       view.camera.getViewTransform(viewportSize ?? pixelSize),
       viewportSize ?? pixelSize,
     );
+    final displayColors = drawsDisplayColors && !captureLinearColor;
+    // Whether the scene pass draws into [outputColor] itself. A frame capture
+    // reads the scene color back, so it keeps the target and the copy.
+    final directOutput =
+        drawsDisplayColors &&
+        capturer == null &&
+        (displayColors || view.target != null);
     // A linear capture skips every resampling pass, but multisampling
     // resolves inside the scene pass, so a view that asks for it keeps it.
     final effectiveAa = captureLinearColor
@@ -5607,6 +5628,7 @@ base class Scene implements SceneGraph {
         effectiveAa == AntiAliasingMode.taa &&
         projectionValid &&
         !captureLinearColor &&
+        !displayColors &&
         !debugActive;
 
     Vector2 currentJitterNdc = Vector2.zero();
@@ -5932,6 +5954,7 @@ base class Scene implements SceneGraph {
       ScenePass(
         camera: camera,
         primaryView: viewIndex >= 0,
+        outputTarget: directOutput ? outputColor : null,
         renderScene: renderScene,
         dimensions: pixelSize,
         environmentMap: environmentMap,
@@ -6012,8 +6035,10 @@ base class Scene implements SceneGraph {
         _ssgiHistoryViewProjection = camera.getViewTransform(pixelSize);
       }
     }
-    if (captureLinearColor) {
-      graph.addPass(SceneColorBlitPass(output: outputColor));
+    if (captureLinearColor || displayColors) {
+      if (!directOutput) {
+        graph.addPass(SceneColorBlitPass(output: outputColor));
+      }
       graph.execute(
         transientsBuffer: transientsBuffer,
         texturePool: pool,

@@ -1,3 +1,7 @@
+## Unreleased
+
+* `Scene.drawsDisplayColors` draws a scene whose materials write display colors straight into each view's output, with no floating-point target and no pass after the scene pass.
+
 ## 0.25.1
 
 * Runs on Flutter 3.47.6 and newer. 0.25.0 asked for 3.50.
