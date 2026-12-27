@@ -71,6 +71,35 @@ void main() {
       expect(identical(firstA, secondA), isFalse);
     });
 
+    // Impeller keeps a framebuffer per color texture, with the views of the
+    // attachments it was first rendered with (flutter/flutter#192538).
+    test('a shed drops the ring together with the pool', () {
+      final surface = Surface();
+      const depth = TransientTextureDescriptor.depth(
+        width: 64,
+        height: 32,
+        format: PixelFormat.d24UnormS8Uint,
+      );
+      final pairs = Map<Object, Object>.identity();
+      void frames() {
+        for (var i = 0; i < 4; i++) {
+          final color = surface.getNextSwapchainColorTexture(a.toSize2D());
+          final attached = surface.transientTexturePool().acquire(depth);
+          expect(pairs[color] ??= attached, same(attached));
+        }
+      }
+
+      frames();
+      expect(pairs, hasLength(2));
+      final last = surface.lastSwapchainColorTexture();
+      expect(surface.shedViewRenderTargets(), greaterThan(0));
+      expect(surface.debugHeldTextureCount, 0);
+      // Still there for a frame that is paced and shows it again.
+      expect(surface.lastSwapchainColorTexture(), same(last));
+      frames();
+      expect(pairs, hasLength(4));
+    });
+
     test('every ring and pool texture is stated to the VM at its size', () {
       final surface = Surface();
       final ring = surface.getNextSwapchainColorTexture(a.toSize2D());

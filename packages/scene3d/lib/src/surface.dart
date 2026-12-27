@@ -111,10 +111,9 @@ class Surface {
   /// targets of sizes other than the current one, returning the bytes
   /// released.
   ///
-  /// The swapchain color ring is left alone. The compositor may still be
-  /// reading the texture most recently issued, and it is two textures against
-  /// a pool holding the shadow atlas, scene color, depth and the post-process
-  /// chain.
+  /// The swapchain color rings go with them, see [_SizedTargets.shed]. The
+  /// texture most recently issued lives on for as long as the compositor or
+  /// [lastSwapchainColorTexture] holds it.
   @internal
   int shedViewRenderTargets() {
     var bytes = 0;
@@ -187,6 +186,23 @@ class _SizedTargets {
   /// The view's frame count when this size last rendered.
   int lastUsed = 0;
 
+  /// Forgets every texture, and releases the pool's.
+  ///
+  /// The ring must not outlive the pool. A scene that draws straight into its
+  /// output (see [Scene.drawsDisplayColors]) renders a ring texture with the
+  /// pool's depth and multisample attachments, and Impeller's Vulkan backend
+  /// keeps the framebuffer it made for a color texture without looking at the
+  /// other attachments again (flutter/flutter#192538). Reusing the ring
+  /// texture would hand the driver the views of freed textures.
+  ///
+  /// The compositor may still be reading a ring texture, so those are dropped
+  /// and not released.
+  void shed() {
+    pool.clear();
+    swapchainColors.clear();
+    cursor = 0;
+  }
+
   /// Releases every texture, which must not be used afterwards.
   void release() {
     pool.clear();
@@ -225,15 +241,14 @@ class _ViewSurface {
     return bytes;
   }
 
-  /// Drops every transient attachment and the other sizes' targets,
-  /// returning the attachment bytes released. The current swapchain ring
-  /// stays, since the compositor may still be reading its latest texture.
+  /// Drops every transient attachment, the swapchain ring and the other
+  /// sizes' targets, returning the attachment bytes released.
   int shed() {
     final bytes = residentBytes;
     while (_sizes.length > 1) {
       _sizes.removeAt(0).release();
     }
-    _sizes.lastOrNull?.pool.clear();
+    _sizes.lastOrNull?.shed();
     return bytes;
   }
 

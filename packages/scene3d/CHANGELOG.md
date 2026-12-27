@@ -1,6 +1,7 @@
 ## Unreleased
 
 * `Scene.drawsDisplayColors` draws a scene whose materials write display colors straight into each view's output, with no floating-point target and no pass after the scene pass.
+* Fix a crash on Vulkan after a memory warning, also when an Android app returns from the background, in a scene with `Scene.drawsDisplayColors`.
 
 ## 0.25.0
 
